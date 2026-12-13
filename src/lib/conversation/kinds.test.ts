@@ -7,6 +7,13 @@ import {
   LINK_NOTE_QUESTION,
   needsLinkNote,
   offerReminderSpec,
+  heardLine,
+  takesTextVerbatim,
+  VOICE_CHECK_OPTIONS,
+  type VoiceCheckContext,
+  voiceCheckSpec,
+  voiceConfirmedFollowUp,
+  voiceRetypeSpec,
 } from "./kinds";
 import { renderQuestion } from "./match";
 
@@ -139,5 +146,43 @@ describe("followUpQuestion", () => {
     expect(followUpQuestion({ ...base, askIntent: true })?.context).toEqual({ inboundMessageId: "in", itemId: "it", text: "dentist" });
     const link = followUpQuestion({ ...base, linkNote: { needed: true, hint: "Instagram" } });
     expect(link).toMatchObject({ question: LINK_NOTE_QUESTION, options: [], context: { hint: "Instagram" } });
+  });
+});
+
+describe("voice_check", () => {
+  const base = { inboundMessageId: "in-1", itemId: "item-1", title: "Electricity bill", dateQuestion: null, suggestedReminder: null };
+  const long = "Remind me to pay the electricity bill of two thousand four hundred rupees before the twentieth of January please, it is urgent";
+
+  it("quotes the first 120 characters and offers Looks right / I'll type it as yes/no", () => {
+    const spec = voiceCheckSpec({ ...base, transcript: long });
+    expect(spec.kind).toBe("voice_check");
+    expect(spec.question).toMatch(/^🎙 I heard: ".{119}…" — is that right\?$/u);
+    expect(spec.options).toEqual(VOICE_CHECK_OPTIONS);
+    expect(VOICE_CHECK_OPTIONS.map((o) => o.label)).toEqual(["Looks right", "I'll type it"]);
+    expect(spec.context).toMatchObject({ stage: "confirm", itemId: "item-1" });
+    const rendered = renderQuestion("q", spec.question, spec.options);
+    expect(rendered.mode).toBe("buttons");
+  });
+
+  it("doesn't add … to a short transcript", () => {
+    expect(voiceCheckSpec({ ...base, transcript: "buy milk" }).question).toBe('🎙 I heard: "buy milk" — is that right?');
+    expect(heardLine("buy\nmilk")).toBe('🎙 Heard: "buy milk"');
+  });
+
+  it("the retype step is a free-text question taken verbatim", () => {
+    const confirm = voiceCheckSpec({ ...base, transcript: "x" });
+    const retype = voiceRetypeSpec(confirm.context as VoiceCheckContext);
+    expect(retype.options).toEqual([]);
+    expect(retype.context).toMatchObject({ stage: "retype", itemId: "item-1" });
+    expect(takesTextVerbatim(retype)).toBe(true);
+    expect(takesTextVerbatim(confirm)).toBe(false);
+    expect(takesTextVerbatim({ kind: "link_note", options: [], context: {} })).toBe(false);
+  });
+
+  it("after confirming, asks the date question the voice note would have asked, else the reminder offer", () => {
+    const ctx = { ...base, stage: "confirm" as const, transcript: "pay bill by the 5th" };
+    expect(voiceConfirmedFollowUp({ ...ctx, dateQuestion }, TZ)?.kind).toBe("date_pick");
+    expect(voiceConfirmedFollowUp({ ...ctx, suggestedReminder: reminder }, TZ)?.kind).toBe("offer_reminder");
+    expect(voiceConfirmedFollowUp(ctx, TZ)).toBeNull();
   });
 });

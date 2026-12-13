@@ -6,7 +6,7 @@ import type { LastList, QuestionOption } from "@/lib/db/schema";
  * rendering, safe defaults and list memory. No DB, no AI.
  */
 
-export const QUESTION_KINDS = ["intent_unclear", "offer_reminder", "date_pick", "link_note"] as const;
+export const QUESTION_KINDS = ["intent_unclear", "offer_reminder", "date_pick", "link_note", "voice_check"] as const;
 export type QuestionKind = (typeof QUESTION_KINDS)[number];
 export type QuestionStatus = "open" | "answered" | "superseded" | "expired" | "cancelled";
 export type { QuestionOption };
@@ -48,8 +48,9 @@ export const LIST_MEMORY_MS = 24 * 60 * 60 * 1000;
 export const SAFE_DEFAULT_DESCRIPTIONS: Record<QuestionKind, string> = {
   intent_unclear: "keep the note",
   offer_reminder: "no reminder; the date stays on the item",
-  date_pick: "no date",
+  date_pick: "no date (after a day was picked: that day, all-day)",
   link_note: "keep the link as is",
+  voice_check: "keep the transcript",
 };
 
 // ---------- button ids ----------
@@ -112,7 +113,8 @@ export function isYesNoQuestion(question: Pick<Question, "options">): boolean {
   return ids.includes("yes") && ids.includes("no");
 }
 
-export type MatchMethod = "button" | "context" | "number" | "label" | "yesno" | "ai";
+/** "text": a free-text question that takes the reply as it is (voice_check's "type it" step), no model call. */
+export type MatchMethod = "button" | "context" | "number" | "label" | "yesno" | "text" | "ai";
 
 export type AnswerMatch =
   | { type: "option"; optionId: string; method: MatchMethod }

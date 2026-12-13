@@ -1,6 +1,17 @@
 import { describe, expect, it } from "vitest";
 import type { Understanding } from "@/lib/ai/understand";
-import { buildItemDraft, formatSavedReply, hasUnderstandableContent, type IngestSource, noteSource } from "./item";
+import {
+  buildItemDraft,
+  formatSavedReply,
+  hasUnderstandableContent,
+  imageSource,
+  type IngestSource,
+  noteSource,
+  pdfSource,
+  SAVED_LEAD,
+  savedLeadFor,
+  voiceSource,
+} from "./item";
 import { INSTAGRAM_NOTICE } from "./link";
 
 
@@ -140,5 +151,41 @@ describe("hasUnderstandableContent", () => {
     expect(hasUnderstandableContent(empty, "  ")).toBe(false);
     expect(hasUnderstandableContent(empty, "my note")).toBe(true);
     expect(hasUnderstandableContent(webSource, "")).toBe(true);
+  });
+});
+
+describe("media sources", () => {
+  it("image: stores OCR text and the description, with the caption as the note", () => {
+    const source = imageSource({ ocr_text: "TOTAL ₹2,400", description: "A photo of an electricity bill." });
+    expect(source).toMatchObject({ sourceType: "image", sourceUrl: null });
+    const draft = buildItemDraft(source, "pay this", null);
+    expect(draft.contentText).toBe("Note: pay this\n\nText in image:\nTOTAL ₹2,400\n\nDescription: A photo of an electricity bill.");
+    expect(draft.title).toBe("Image");
+    expect(draft.sourceType).toBe("image");
+  });
+
+  it("image without text: description only", () => {
+    expect(imageSource({ ocr_text: "", description: "A sunset." }).content).toBe("Description: A sunset.");
+  });
+
+  it("pdf: key text under the filename; filename title as fallback", () => {
+    const source = pdfSource("Invoice_March.pdf", "Amount due: 500", "Invoice March");
+    expect(source.content).toBe("File: Invoice_March.pdf\n\nAmount due: 500");
+    expect(buildItemDraft(source, "", null).title).toBe("Invoice March");
+    expect(buildItemDraft(pdfSource(null, "x", null), "", null).title).toBe("PDF document");
+  });
+
+  it("voice: the transcript is a note", () => {
+    const draft = buildItemDraft(voiceSource(" buy milk "), "", null);
+    expect(draft).toMatchObject({ sourceType: "voice", contentText: "buy milk", title: "buy milk", contentKind: "note" });
+  });
+
+  it("the saved reply starts with 🖼 for images and 📄 for PDFs", () => {
+    const draft = { title: "Bill", summary: null, topic: "bills", priority: "high" as const, notice: null };
+    expect(formatSavedReply(draft, savedLeadFor("image"))).toBe("🖼 Saved: *Bill*\n🏷 bills · high");
+    expect(formatSavedReply(draft, savedLeadFor("pdf"))).toMatch(/^📄 Saved: \*Bill\*/u);
+    expect(formatSavedReply(draft, savedLeadFor("voice"))).toMatch(/^✅ Saved/u);
+    expect(formatSavedReply(draft)).toMatch(/^✅ Saved/u);
+    expect(SAVED_LEAD.updated).toBe("✏️ Updated");
   });
 });

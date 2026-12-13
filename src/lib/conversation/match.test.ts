@@ -189,8 +189,9 @@ describe("safe defaults", () => {
     expect(SAFE_DEFAULT_DESCRIPTIONS).toEqual({
       intent_unclear: "keep the note",
       offer_reminder: "no reminder; the date stays on the item",
-      date_pick: "no date",
+      date_pick: "no date (after a day was picked: that day, all-day)",
       link_note: "keep the link as is",
+      voice_check: "keep the transcript",
     });
   });
 });

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { conversationQuestions, users } from "@/lib/db/schema";
+import { conversationQuestions, items, users } from "@/lib/db/schema";
 import { argsOf, createFakeDb, renderSql } from "@/test/fake-db";
 
 const fake = createFakeDb();
@@ -211,5 +211,47 @@ describe("list memory", () => {
     expect(await q.listItemAt(USER, "search", 2, NOW)).toBe("b");
     expect(await q.listItemAt(USER, "reminders", 2, NOW)).toBeNull();
     expect(await q.listItemAt(USER, "search", 2, NOW)).toBeNull();
+  });
+});
+
+describe("round-2 AM/PM date_pick keeps the chosen day", () => {
+  const amPm = () =>
+    row({
+      kind: "date_pick",
+      rounds: 2,
+      options: [
+        { id: "d1", label: "Mon 14 Dec, 8:00 AM" },
+        { id: "d2", label: "Mon 14 Dec, 8:00 PM" },
+      ],
+      context: {
+        inboundMessageId: "inbound-1",
+        itemId: "item-1",
+        title: "Dentist",
+        candidates: {
+          d1: { startAt: "2026-12-14T08:00:00+05:30", allDay: false },
+          d2: { startAt: "2026-12-14T20:00:00+05:30", allDay: false },
+        },
+        fallbackDay: { startAt: "2026-12-14T00:00:00+05:30", allDay: true },
+      },
+    });
+  const keptDay = { suggestedReminder: { title: "Dentist", startAt: "2026-12-14T00:00:00+05:30", allDay: true } };
+
+  it("on expiry: close, then the all-day day on the item, in one batch", async () => {
+    fake.queue([{ ...amPm(), expiresAt: new Date("2026-12-13T09:59:00Z") }]);
+    expect(await q.getOpenQuestion(USER, NOW)).toBeNull();
+    const [close, keep] = fake.batches[0];
+    expect(argsOf(close, "set")?.[0]).toMatchObject({ status: "expired" });
+    expect(keep.table).toBe(items);
+    expect(argsOf(keep, "set")?.[0]).toEqual(keptDay);
+  });
+
+  it("when superseded by a new question: same, before the insert", async () => {
+    fake.queue([amPm()]);
+    fake.queueBatch([[{ id: amPm().id }], [], [row({ id: "new" })]]);
+    await q.openQuestion(USER, spec, NOW);
+    const [close, keep, insert] = fake.batches[0];
+    expect(argsOf(close, "set")?.[0]).toMatchObject({ status: "superseded" });
+    expect(argsOf(keep, "set")?.[0]).toEqual(keptDay);
+    expect(insert.kind).toBe("insert");
   });
 });

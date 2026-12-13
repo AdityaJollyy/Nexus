@@ -1,9 +1,10 @@
 import type { IntentResult } from "@/lib/ai/intent";
+import { clampChars } from "@/lib/ai/prompt";
 import type { DateQuestion } from "@/lib/ai/understand";
 import { formatReminderTime } from "@/lib/calendar/event";
 import type { SuggestedReminder } from "@/lib/db/schema";
 import type { IngestSource, NonNoteIntent } from "@/lib/ingest/item";
-import type { QuestionOption, QuestionSpec } from "./match";
+import type { Question, QuestionOption, QuestionSpec } from "./match";
 
 /**
  * Pure builders for each question kind: the text, options and the context
@@ -84,6 +85,12 @@ export type DatePickContext = {
   /** What the user wrote, so a typed answer ("June") can be combined with it ("by the 5th"). */
   originalText?: string;
   candidates: Record<string, DateCandidate>;
+  /**
+   * Set on the round-2 AM/PM question: the day already chosen, all-day. If the
+   * question is skipped, ignored or expires, this goes on the item instead of
+   * no date (see SAFE_DEFAULT_ACTIONS.date_pick).
+   */
+  fallbackDay?: DateCandidate;
 };
 
 /** Shown under every date question: the options are suggestions, not the only answers. */
@@ -121,6 +128,69 @@ export function needsLinkNote(source: Pick<IngestSource, "sourceUrl" | "notice">
 
 export function linkNoteSpec(ctx: LinkNoteContext): QuestionSpec {
   return { kind: "link_note", question: LINK_NOTE_QUESTION, options: [], context: ctx };
+}
+
+// ---------- voice_check ----------
+
+/** How much of the transcript the question (and the "🎙 Heard" line) quotes. */
+export const HEARD_PREVIEW_CHARS = 120;
+
+/** yes/no ids, so a typed "yes" / "no" / "haan" matches without a model call. */
+export const VOICE_CHECK_OPTIONS: QuestionOption[] = [
+  { id: "yes", label: "Looks right" },
+  { id: "no", label: "I'll type it" },
+];
+export const VOICE_RETYPE_QUESTION = "✍️ Okay — type it out and I'll replace the transcript.";
+
+export type VoiceCheckContext = {
+  inboundMessageId: string;
+  itemId: string;
+  /** confirm: "is that right?"; retype: the next text replaces the transcript. */
+  stage: "confirm" | "retype";
+  /** Start of the transcript (for a later date question's original text). */
+  transcript: string;
+  title: string;
+  /** The follow-up the transcript would have asked, asked once the user confirms it. */
+  dateQuestion: DateQuestion | null;
+  suggestedReminder: SuggestedReminder | null;
+};
+
+/** The transcript as one line, cut to `max` characters with "…". */
+export function transcriptPreview(transcript: string, max = HEARD_PREVIEW_CHARS): string {
+  return clampChars(transcript.replace(/\s+/g, " "), max);
+}
+
+/** '🎙 Heard: "…"' line put before every reply to a voice note. */
+export function heardLine(transcript: string): string {
+  return `🎙 Heard: "${transcriptPreview(transcript)}"`;
+}
+
+export function voiceCheckSpec(ctx: Omit<VoiceCheckContext, "stage">): QuestionSpec {
+  const context: VoiceCheckContext = { ...ctx, stage: "confirm", transcript: ctx.transcript.slice(0, MAX_ORIGINAL_TEXT_CHARS) };
+  return {
+    kind: "voice_check",
+    question: `🎙 I heard: "${transcriptPreview(ctx.transcript)}" — is that right?`,
+    options: VOICE_CHECK_OPTIONS,
+    context,
+  };
+}
+
+/** After "I'll type it": a free-text question whose answer replaces the transcript. */
+export function voiceRetypeSpec(ctx: VoiceCheckContext): QuestionSpec {
+  return { kind: "voice_check", question: VOICE_RETYPE_QUESTION, options: [], context: { ...ctx, stage: "retype" } };
+}
+
+/** A question whose reply is taken as it is (no matching, no model call): voice_check's retype step. */
+export function takesTextVerbatim(q: Pick<Question, "kind" | "options" | "context">): boolean {
+  return q.kind === "voice_check" && q.options.length === 0 && (q.context as Partial<VoiceCheckContext>).stage === "retype";
+}
+
+/** After the transcript is confirmed: the date question it would have asked, else the reminder offer. */
+export function voiceConfirmedFollowUp(c: VoiceCheckContext, timezone: string): QuestionSpec | null {
+  const base = { inboundMessageId: c.inboundMessageId, itemId: c.itemId };
+  if (c.dateQuestion) return datePickSpec({ ...base, title: c.title, originalText: c.transcript }, c.dateQuestion, timezone);
+  if (c.suggestedReminder) return offerReminderSpec({ ...base, reminder: c.suggestedReminder }, timezone);
+  return null;
 }
 
 // ---------- choosing the follow-up after saving ----------

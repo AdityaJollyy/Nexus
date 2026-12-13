@@ -73,3 +73,21 @@ describe("routeInbound", () => {
     });
   });
 });
+
+describe("routeInbound: voice notes", () => {
+  it("routes a transcribed voice note exactly like text", () => {
+    expect(routeInbound({ messageType: "voice", inbound: text("yes"), isCommand: false, via: "open" })).toEqual({ type: "answer" });
+    expect(routeInbound({ messageType: "voice", inbound: text("help"), isCommand: true, via: null })).toEqual({ type: "command" });
+    expect(routeInbound({ messageType: "voice", inbound: text("the 6th", "wamid.Q"), isCommand: false, via: "context" })).toEqual({
+      type: "answer",
+    });
+    expect(routeInbound({ messageType: "voice", inbound: text("buy milk"), isCommand: false, via: null })).toEqual({
+      type: "new_message",
+    });
+  });
+
+  it("an image or untranscribed audio never answers a question", () => {
+    expect(routeInbound({ messageType: "image", inbound: none, isCommand: false, via: "open" })).toEqual({ type: "new_message" });
+    expect(routeInbound({ messageType: "audio", inbound: none, isCommand: false, via: "open" })).toEqual({ type: "new_message" });
+  });
+});

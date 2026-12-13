@@ -1,11 +1,12 @@
-import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import { z } from "zod";
 import { generateJson } from "@/lib/ai/gemini";
 import { fenceData } from "@/lib/ai/prompt";
 import { type Db, getDb } from "@/lib/db/client";
-import { conversationQuestions, users } from "@/lib/db/schema";
+import { conversationQuestions, items, users } from "@/lib/db/schema";
 import { env } from "@/lib/env";
+import type { DatePickContext } from "./kinds";
 import {
   isExpired,
   pickListItem,
@@ -51,17 +52,43 @@ export function logQuestion(event: string, fields: Record<string, unknown>): voi
   console.info(`[question] ${event}`, fields);
 }
 
+/** Statuses closeWithDefault / supersede leave a question in. */
+const DEFAULT_CLOSED_STATUSES: QuestionStatus[] = ["superseded", "expired", "cancelled"];
+
+/**
+ * A round-2 AM/PM date_pick (context.fallbackDay) that closes without an
+ * answer: the day already chosen goes on the item, all-day. It runs only if
+ * this batch's close went through (the question is closed, not answered) and
+ * the item has no reminder yet, so it never overwrites a picked time.
+ */
+function keepFallbackDay(db: Db, q: Question): BatchItem<"pg">[] {
+  const c = q.context as Partial<DatePickContext>;
+  if (!c.fallbackDay || !c.itemId || !c.title) return [];
+  const closedUnanswered = sql`exists (select 1 from ${conversationQuestions} where ${and(
+    eq(conversationQuestions.id, q.id),
+    eq(conversationQuestions.userId, q.userId),
+    inArray(conversationQuestions.status, DEFAULT_CLOSED_STATUSES),
+  )})`;
+  return [
+    db
+      .update(items)
+      .set({ suggestedReminder: { title: c.title, startAt: c.fallbackDay.startAt, allDay: true } })
+      .where(and(eq(items.id, c.itemId), eq(items.userId, q.userId), isNull(items.suggestedReminder), closedUnanswered)),
+  ];
+}
+
 /**
  * Extra statements that apply a question's safe default, run in the same
- * batch that closes it. Every current default leaves saved data untouched
- * (the item was saved before asking), so they are all empty; a future kind
- * whose default needs a write returns its statements here.
+ * batch that closes it (after the close). Most defaults leave saved data
+ * untouched (the item was saved before asking); date_pick's round-2 AM/PM
+ * question keeps the chosen day.
  */
 export const SAFE_DEFAULT_ACTIONS: Record<QuestionKind, (db: Db, q: Question) => BatchItem<"pg">[]> = {
   intent_unclear: () => [],
   offer_reminder: () => [],
-  date_pick: () => [],
+  date_pick: keepFallbackDay,
   link_note: () => [],
+  voice_check: () => [],
 };
 
 function closeStatement(db: Db, q: Question, status: QuestionStatus, from: QuestionStatus[]) {

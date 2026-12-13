@@ -249,7 +249,7 @@ describe("summary describes only the user's content", () => {
 
     const prompt: string = generateContent.mock.calls[0][0].config.systemInstruction;
     expect(prompt).toContain(
-      "The summary describes the saved content for the user. Never mention missing information, ambiguity, clarification, reminders or what Nexus will do. For a short note, just restate it clearly.",
+      "The summary describes the saved content for the user. Never mention missing information, ambiguity, clarification, reminders or what Nexus will do. Never add advice, opinions, encouragement or facts that are not in the content.",
     );
     expect(prompt).toContain(SUMMARY_CONTENT_RULE);
     expect(result.summary).toBe("Submit the form by the 5th.");
@@ -330,10 +330,17 @@ describe("prompts", () => {
   it("system prompt states the rules", () => {
     const p = buildSystemPrompt(NOW, TZ);
     expect(p).toContain("<content>");
-    expect(p).toMatch(/only when .* clear, specific future date/);
+    expect(p).toMatch(/whenever the content or note names a specific future day or date .* even with no time of day/);
+    expect(p).toContain("A weekday means the next upcoming one. Exception: if today (see above) is that same weekday");
+    expect(p).toContain("No time of day → allDay true");
+    expect(p).toContain("Leave it null only when no day or date is mentioned at all");
     expect(p).toMatch(/high for deadlines, money .* exams and interviews/);
-    expect(p).toContain("2 to 4 complete sentences, aim for 40–70 words, never more than 90");
+    expect(p).toContain("under about 40 words: exactly ONE sentence that restates it clearly");
+    expect(p).toContain("2 to 4 complete sentences (never a single long sentence) on what it is and what matters in it, never more than 90 words");
+    expect(p).not.toMatch(/aim for|40–70/);
+    expect(p).toContain("Never add advice, opinions, encouragement or facts that are not in the content.");
     expect(p).toContain("Never end with '…'");
+    expect(p).toContain("The next 7 days: Sun 13 Dec, Mon 14 Dec, Tue 15 Dec, Wed 16 Dec, Thu 17 Dec, Fri 18 Dec, Sat 19 Dec.");
     expect(p).toContain("a complete phrase, at most 80 characters");
   });
 

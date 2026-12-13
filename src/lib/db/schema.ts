@@ -45,7 +45,7 @@ export const contentKindEnum = pgEnum("content_kind", [
 export const priorityEnum = pgEnum("priority", ["high", "medium", "low"]);
 export const itemStatusEnum = pgEnum("item_status", ["active", "archived"]);
 export const reminderStatusEnum = pgEnum("reminder_status", ["pending_calendar", "scheduled", "failed", "cancelled"]);
-export const questionKindEnum = pgEnum("question_kind", ["intent_unclear", "offer_reminder", "date_pick", "link_note"]);
+export const questionKindEnum = pgEnum("question_kind", ["intent_unclear", "offer_reminder", "date_pick", "link_note", "voice_check"]);
 export const questionStatusEnum = pgEnum("question_status", ["open", "answered", "superseded", "expired", "cancelled"]);
 export const googleConnectionStatusEnum = pgEnum("google_connection_status", ["active", "revoked"]);
 

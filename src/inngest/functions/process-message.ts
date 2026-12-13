@@ -1,5 +1,6 @@
 import { and, eq, ne } from "drizzle-orm";
 import { classifyIntent, shouldAskIntent } from "@/lib/ai/intent";
+import { readImage, readPdf, titleFromFilename, transcribeAudio, transcriptContent } from "@/lib/ai/media";
 import { understand } from "@/lib/ai/understand";
 import { parseCommand, runCommand } from "@/lib/commands/router";
 import {
@@ -11,7 +12,13 @@ import {
   STALE_TAP_REPLY,
   unreadableTapReply,
 } from "@/lib/conversation/answer";
-import { followUpQuestion, needsLinkNote } from "@/lib/conversation/kinds";
+import {
+  followUpQuestion,
+  heardLine,
+  needsLinkNote,
+  takesTextVerbatim,
+  voiceCheckSpec,
+} from "@/lib/conversation/kinds";
 import { closeWithDefault, logQuestion, type MatchMethod, matchAnswer } from "@/lib/conversation/questions";
 import { resolveFreeTextAnswer } from "@/lib/conversation/resolve";
 import { routeInbound } from "@/lib/conversation/route";
@@ -21,14 +28,21 @@ import { env } from "@/lib/env";
 import {
   buildItemDraft,
   EMPTY_TEXT_REPLY,
+  EMPTY_VOICE_REPLY,
   formatSavedReply,
   handleIntent,
   hasUnderstandableContent,
+  imageSource,
   type IngestSource,
   noteSource,
+  pdfSource,
+  savedLeadFor,
   SOURCE_LABELS,
+  voiceSource,
 } from "@/lib/ingest/item";
 import { extractLink } from "@/lib/ingest/link";
+import { mediaFailureReply, withMedia } from "@/lib/ingest/media";
+import { fixedReply, type MessageRoute, routeMessage } from "@/lib/ingest/media-route";
 import { saveItem } from "@/lib/ingest/save";
 import { findFirstUrl } from "@/lib/ingest/url";
 import { appendPendingNotes, askQuestion, claimPendingNotes, sendText } from "@/lib/whatsapp/client";
@@ -37,11 +51,12 @@ import { inboundMessageSchema, toInboundReply } from "@/lib/whatsapp/types";
 import { inngest, messageReceived, reminderCreated } from "../client";
 
 const FAILURE_REPLY = "Sorry, something went wrong processing that.";
+/** How much of a file's stored text a later date question gets as "the original message". */
+const MAX_MEDIA_ORIGINAL_TEXT = 1000;
 
-/** Images, documents and voice notes are handled in Phase 5. */
-function nonTextReply(type: string): string {
-  if (type === "unsupported" || type === "interactive" || type === "button") return "Sorry, I couldn't read that message.";
-  return `Got your ${type}. (Processing comes in a later phase.)`;
+/** A spoken command ("Connect calendar.") without the full stop speech-to-text adds. */
+function spokenCommandText(transcript: string): string {
+  return transcript.trim().replace(/[.!?।]+$/u, "");
 }
 
 async function getWaId(userId: string): Promise<string | null> {
@@ -97,11 +112,13 @@ export const processMessage = inngest.createFunction(
       if (!user) throw new Error("User row missing for inbound message");
 
       const parsed = inboundMessageSchema.safeParse(row.raw);
+      const route: MessageRoute = parsed.success ? routeMessage(parsed.data) : { type: "unreadable" };
       return {
         waId: user.waId,
         timezone: user.timezone || env.DEFAULT_TIMEZONE,
         waMessageId: row.waMessageId,
         type: parsed.success ? parsed.data.type : "unknown",
+        route,
         inbound: parsed.success
           ? toInboundReply(parsed.data)
           : { text: null, buttonId: null, buttonTitle: null, contextId: null, errorCodes: [] },
@@ -109,13 +126,32 @@ export const processMessage = inngest.createFunction(
     });
     if (!loaded) return { skipped: true };
 
-    const { inbound, timezone } = loaded;
+    const { timezone, route: messageRoute } = loaded;
+
+    // A voice note becomes its transcript first: from here on it is routed like
+    // typed text (commands, an answer to the open question, or a new message).
+    const voice =
+      messageRoute.type === "voice"
+        ? await step.run("transcribe-voice", () =>
+            withMedia(messageRoute.mediaId, (file) => transcribeAudio(file.data, messageRoute.mimeType)),
+          )
+        : null;
+    const transcription = voice?.status === "ok" ? voice.value : null;
+    const transcript = transcription?.transcript ?? "";
+
+    const inbound = transcription ? { ...loaded.inbound, text: transcript } : loaded.inbound;
     const text = (inbound.text ?? "").trim();
-    const command = loaded.type === "text" ? parseCommand(text) : null;
+    const command =
+      loaded.type === "text" ? parseCommand(text) : transcript ? parseCommand(spokenCommandText(transcript)) : null;
 
     // Order: taps → commands → the question this could answer → normal routing.
     const target = await step.run("find-question", () => findTargetQuestion(userId, inbound));
-    const route = routeInbound({ messageType: loaded.type, inbound, isCommand: command !== null, via: target?.via ?? null });
+    const route = routeInbound({
+      messageType: transcript ? "voice" : loaded.type,
+      inbound,
+      isCommand: command !== null,
+      via: target?.via ?? null,
+    });
 
     let plan: ReplyPlan | null = null;
 
@@ -143,6 +179,10 @@ export const processMessage = inngest.createFunction(
         plan = { reply: invalidNumberReply(match.max) }; // the question stays open
       } else if (match.type === "wrong_question") {
         plan = { reply: STALE_TAP_REPLY };
+      } else if (text && takesTextVerbatim(q)) {
+        // voice_check's "type it" step: the reply is the replacement text, as it is.
+        input = { optionId: null, text };
+        method = "text";
       } else if (text) {
         // Not a clear answer: one model call says what it means for this question
         // (a typed date for date_pick, an option or free text otherwise) or that it is something new.
@@ -169,14 +209,60 @@ export const processMessage = inngest.createFunction(
         await step.run("supersede-question", () => closeWithDefault(q, "superseded"));
       }
 
-      if (loaded.type !== "text") {
-        plan = { reply: nonTextReply(loaded.type) };
+      const fixed = fixedReply(messageRoute);
+      if (fixed) {
+        plan = { reply: fixed };
+      } else if (messageRoute.type === "image" || messageRoute.type === "pdf") {
+        // Download + Gemini in one step (bytes can't be a step result); saving is its own step.
+        const now = new Date();
+        const read = await step.run(`read-${messageRoute.type}`, async () => {
+          if (messageRoute.type === "image") {
+            const r = messageRoute;
+            const result = await withMedia(r.mediaId, (file) => readImage(file.data, r.mimeType, r.caption, { now, timezone }));
+            if (result.status !== "ok") return result;
+            return { status: "ok" as const, value: { source: imageSource(result.value), understanding: result.value } };
+          }
+          const r = messageRoute;
+          const result = await withMedia(r.mediaId, (file) => readPdf(file.data, r.filename, r.caption, { now, timezone }));
+          if (result.status !== "ok") return result;
+          const source = pdfSource(r.filename, result.value.key_text, titleFromFilename(r.filename));
+          return { status: "ok" as const, value: { source, understanding: result.value } };
+        });
+
+        if (read.status !== "ok") {
+          plan = { reply: mediaFailureReply(read) };
+        } else {
+          const { source, understanding } = read.value;
+          const caption = messageRoute.caption;
+          const draft = buildItemDraft(source, caption, understanding);
+          const { itemId } = await step.run("save-item", () => saveItem(userId, loaded.waMessageId, draft));
+          plan = {
+            reply: formatSavedReply(draft, savedLeadFor(source.sourceType)),
+            question: followUpQuestion({
+              inboundMessageId,
+              itemId,
+              text: (draft.contentText ?? draft.title).slice(0, MAX_MEDIA_ORIGINAL_TEXT),
+              timezone,
+              intent: null,
+              askIntent: false, // a file is always kept as it is
+              linkNote: { needed: false, hint: null },
+              title: draft.title,
+              dateQuestion: draft.dateQuestion,
+              suggestedReminder: draft.suggestedReminder,
+            }),
+          };
+        }
+      } else if (voice && voice.status !== "ok") {
+        plan = { reply: mediaFailureReply(voice) };
       } else if (!text) {
-        plan = { reply: EMPTY_TEXT_REPLY };
+        plan = { reply: transcription ? EMPTY_VOICE_REPLY : EMPTY_TEXT_REPLY };
       } else {
-        // A URL anywhere in the text means "save this link"; the rest of the text is the user's note.
-        const link = findFirstUrl(text);
-        const classified = link ? null : await step.run("classify-intent", () => classifyIntent(text));
+        // A URL anywhere in typed text means "save this link"; the rest of the text is the user's note.
+        const link = transcription ? null : findFirstUrl(text);
+        // An unclear transcript is always saved as a note first, then checked with the user.
+        const voiceUnclear = transcription?.clarity === "unclear";
+        const classified =
+          link || voiceUnclear ? null : await step.run("classify-intent", () => classifyIntent(text));
         const intent = classified?.intent ?? "save_note";
 
         if (intent !== "save_note") {
@@ -186,7 +272,9 @@ export const processMessage = inngest.createFunction(
           const note = link ? link.note : "";
           const source: IngestSource = link
             ? await step.run("extract-link", () => extractLink(link.url, link.note))
-            : noteSource(text);
+            : transcription
+              ? voiceSource(transcriptContent(transcription))
+              : noteSource(text);
 
           const understanding = hasUnderstandableContent(source, note)
             ? await step.run("understand", () =>
@@ -205,24 +293,38 @@ export const processMessage = inngest.createFunction(
           const { itemId } = await step.run("save-item", () => saveItem(userId, loaded.waMessageId, draft));
           plan = {
             reply: formatSavedReply(draft),
-            question: followUpQuestion({
-              inboundMessageId,
-              itemId,
-              text,
-              timezone,
-              intent: classified?.raw ?? null,
-              askIntent: classified ? shouldAskIntent(classified.raw, text) : false,
-              linkNote: { needed: link !== null && needsLinkNote(source, note), hint: source.hint },
-              title: draft.title,
-              dateQuestion: draft.dateQuestion,
-              suggestedReminder: draft.suggestedReminder,
-            }),
+            question: voiceUnclear
+              ? voiceCheckSpec({
+                  inboundMessageId,
+                  itemId,
+                  transcript,
+                  title: draft.title,
+                  dateQuestion: draft.dateQuestion,
+                  suggestedReminder: draft.suggestedReminder,
+                })
+              : followUpQuestion({
+                  inboundMessageId,
+                  itemId,
+                  text,
+                  timezone,
+                  intent: classified?.raw ?? null,
+                  askIntent: classified ? shouldAskIntent(classified.raw, text) : false,
+                  linkNote: { needed: link !== null && needsLinkNote(source, note), hint: source.hint },
+                  title: draft.title,
+                  dateQuestion: draft.dateQuestion,
+                  suggestedReminder: draft.suggestedReminder,
+                }),
           };
         }
       }
     }
 
-    const final = plan;
+    // Every reply to a voice note starts with what was heard, except when the
+    // reply asks voice_check (which quotes the transcript itself).
+    const final: ReplyPlan =
+      transcript && plan.question?.kind !== "voice_check"
+        ? { ...plan, reply: [heardLine(transcript), plan.reply].filter(Boolean).join("\n") }
+        : plan;
     // The composed reply (which claims pending notes) is memoized, so a retried
     // send re-uses it instead of claiming notes again. With no text reply, the
     // notes go in their own message before the question.

@@ -19,7 +19,8 @@ export type Route =
  * Pure routing for one inbound message, given whether it is a command and
  * which question (if any) it could answer. Order: taps → commands → question
  * → normal routing; except that a bare number, yes/no or skip goes to the
- * question even before commands.
+ * question even before commands. Pass messageType "voice" for a voice note
+ * with its transcript as inbound.text: it is routed exactly like text.
  */
 export function routeInbound(args: {
   messageType: string;
@@ -32,7 +33,8 @@ export function routeInbound(args: {
   if (isUnreadableTap(inbound)) return via === "context" ? { type: "unreadable_tap" } : { type: "stale_tap" };
   if (inbound.buttonId) return via ? { type: "answer" } : { type: "stale_tap" };
 
-  if (messageType !== "text") return { type: "new_message" };
+  // A transcribed voice note is routed like the text it contains.
+  if (messageType !== "text" && messageType !== "voice") return { type: "new_message" };
 
   const shortAnswer = isShortAnswerText(inbound.text);
   if (isCommand && !(via && shortAnswer)) return { type: "command" };

@@ -40,17 +40,26 @@ Next.js 16 App Router · TypeScript (strict) · npm (not pnpm/yarn) · Drizzle O
 - Questions are normal replies inside the 24h window. Nexus never asks first and never chases an unanswered question (expiry is lazy, 2h, no cron).
 - The user's answer is untrusted data: fence it in prompts, and validate every button/option id against the user's own question.
 - Order in process-message: taps → commands → the question (context.id swipe-reply / button id / open question) → normal routing. Exception: while a question is open, a message that is only a number, yes/no or skip goes to the question, never to commands.
+- voice_check's "type it" step takes the next text as it is (`takesTextVerbatim`, match method `text`, no model call).
 - When matchAnswer can't match a reply, exactly ONE model call resolves it (`resolveFreeTextAnswer`): `resolveDateAnswer` for date_pick, `interpretAnswer` for every other kind. Either can say "new_message" (then the question is superseded and the message processed normally). Model output is validated in code (option ids against the question, dates via `acceptDateAnswer`).
 - Answers are claimed atomically (`claimAnswer`, `answeredBy` = inbound message id) inside one memoized step; every answer action must be idempotent.
-- Logs carry question id, kind, status changes and match method (button | context | number | label | yesno | ai) — never question or answer text.
+- Logs carry question id, kind, status changes and match method (button | context | number | label | yesno | text | ai) — never question or answer text.
 - Meta shapes used: send `type: "interactive"`, `interactive.type: "button"` (≤3 buttons, title ≤20 chars, id ≤256, body ≤1024); inbound `context {from,id}`, `interactive.button_reply|list_reply {id,title}`, `button {payload,text}`. Button id = `<questionId>:<optionId>`. A WhatsApp Web tap can arrive as an `errors` array with code 131000 plus `context.id`: reply asking for the number, keep the question open.
 
 | kind | asked when | options | safe default |
 | --- | --- | --- | --- |
 | `intent_unclear` | intent confidence < 0.6 and text < 300 chars (no link); asked after saving as a note | Keep note + top two of Search memory / Set reminder / Just chatting | keep the note |
 | `offer_reminder` | the saved item has a clear future `suggested_reminder` (or a `date_pick` was answered) | Add reminder / No thanks | no reminder; the date stays on the item (`remind` adds it later) |
-| `date_pick` | `understand()` returns `date_question`: a deadline/event whose exact date or time is ambiguous (forces `suggested_reminder` null) | 2–3 candidate dates (`d1`…), or a typed date ("June", "20 Jan") combined with the original message; must be future and < 2 years away, else it counts as a round | no date |
+| `date_pick` | `understand()` returns `date_question`: a deadline/event whose exact date or time is ambiguous (forces `suggested_reminder` null) | 2–3 candidate dates (`d1`…), or a typed date ("June", "20 Jan") combined with the original message; must be future and < 2 years away, else it counts as a round. A picked/typed day whose original text still has a bare hour ("next Monday at 8") asks AM/PM as round 2 (`applyBareHourGuard`; not after a same-day time question) | no date; for the round-2 AM/PM question, the chosen day all-day (`fallbackDay`, written only if closed unanswered and the item has no reminder) |
 | `link_note` | a link with nothing readable (unreadable page, Instagram, YouTube metadata only) and no note from the user | free text (or *skip*) | keep the link as is |
+| `voice_check` | a voice transcript Gemini marks `clarity: "unclear"`; asked after saving it as a note (no intent routing). Takes priority over the other kinds; confirming asks the date_pick/offer_reminder it would have asked | Looks right (`yes`) / I'll type it (`no`) → then free text: the typed text re-runs intent + understand and rewrites the SAME item | keep the transcript |
+
+## Media (Phase 5)
+
+- `routeMessage` (pure) picks the reader by WhatsApp type/MIME: image (jpeg/png/webp), PDF, audio (voice notes are OGG/Opus, sent to Gemini as `audio/ogg`: verified to work, no conversion). Other documents → "I can read PDFs, images, links, text and voice notes for now."; sticker/video/location/contacts → "I can't save that type yet."
+- Download + Gemini run in ONE step (`withMedia`): Inngest step results are size-capped JSON, so bytes never cross a step. >20 MB → "That file is too big (max 20 MB)"; 4xx from Graph → "please send it again"; transient errors throw (step retries). The media URL is a credential: never logged.
+- A voice note is transcribed before routing and then handled exactly like typed text (commands, answers to the open question, new message, source_type `voice`). Every voice reply starts with `🎙 Heard: "<120 chars>"` (except when it asks voice_check, which quotes it itself).
+- Images/PDFs are always saved (no intent routing), then the usual date_pick / offer_reminder follow-up.
 
 ## Folder map
 
@@ -68,7 +77,9 @@ src/
     ai/
       gemini.ts        GoogleGenAI client + generateJson (Zod → Gemini JSON schema, one retry on validation failure, logs model/latency/tokens only)
       intent.ts        classify text: save_note | question | reminder | smalltalk (low confidence → save_note)
-      understand.ts    title/summary/topic/kind/priority/entities/reminder/date_question extraction (MODEL_FAST); lengths clamped, past reminders dropped; the summary describes only the user's content (SUMMARY_CONTENT_RULE), never Nexus's reasoning
+      understand.ts    title/summary/topic/kind/priority/entities/reminder/date_question extraction (MODEL_FAST); lengths clamped, past reminders dropped (finishUnderstanding, shared with media); the summary describes only the user's content (SUMMARY_CONTENT_RULE), never Nexus's reasoning
+      date-guards.ts   pure, deterministic date ambiguity checks run after the model (weekday = today, "next <weekday>" ≤2 days away, bare hour without am/pm) → 2-option date question; never invent a date. Reused by Phase 7's parseReminder
+      media.ts         inlineData readers: readImage (OCR + description + understand fields), readPdf (+ key_text ≤8,000), transcribeAudio (verbatim transcript, English translation, clarity)
       prompt.ts        fenceData (untrusted text in <tags>), user-local "now" string, clamps (pure)
     ingest/
       ssrf.ts          safeFetch: http(s) on 80/443 only, DNS-checked + connection pinned, ≤3 redirects re-checked, 10s, 3 MB
@@ -76,6 +87,8 @@ src/
       url.ts           findFirstUrl (URL + rest of text as note), classifyUrl youtube|instagram|web (pure)
       link.ts          extractLink: YouTube oEmbed + Gemini video summary; Instagram never fetched; web via Readability/jsdom
       item.ts          ItemDraft builder + "✅ Saved" reply formatter + intent placeholder replies (pure)
+      media-route.ts   routeMessage: WhatsApp type/MIME → text | image | pdf | voice | fixed reply (pure)
+      media.ts         withMedia: download + read in one step; too big / unavailable → reply
       save.ts          saveItem (idempotent per wa_message_id; embedding null until Phase 6)
     calendar/
       crypto.ts        AES-256-GCM for tokens at rest (iv.tag.ciphertext)
@@ -98,6 +111,7 @@ src/
       types.ts         Zod webhook payload schemas (loose) + extractMessages, toInboundReply (button/list/context/errors)
       ingest.ts        allowlist → upsert user → idempotent inbound insert → send event
       client.ts        sendText / sendButtons (24h guard, splitting), askQuestion, markAsRead, appendPendingNotes / claimPendingNotes
+      media.ts         downloadMedia: Graph media URL → bytes (Bearer on both calls, https only, 20 MB cap, URL never logged)
       window.ts        isWithinReplyWindow (23h50m), text.ts splitter, allowlist.ts
     env.ts             Zod-validated, lazily parsed server env (the only env access point)
     env.test.ts        Vitest tests for env parsing
@@ -107,6 +121,7 @@ src/
 drizzle/               Generated SQL migrations + snapshots (0000 hand-prepended with CREATE EXTENSION vector)
 scripts/
   db-check.ts          Prints PG version, checks pgvector, lists tables
+  test-voice.ts        Transcribes ./samples/voice.ogg (or a given path) with the app's code; samples/ is gitignored
 drizzle.config.ts      drizzle-kit config (reads DATABASE_URL from .env.local)
 vitest.config.mts      Vitest (node environment, `@` -> src)
 src/test/fake-db.ts    Test helper: records drizzle builder chains in place of getDb()
@@ -121,6 +136,7 @@ npm test               # vitest run
 npm run db:generate    # drizzle-kit generate (new migration from schema.ts)
 npm run db:migrate     # drizzle-kit migrate (apply to DATABASE_URL)
 npx tsx scripts/db-check.ts
+npx tsx scripts/test-voice.ts [path]   # live Gemini check of a voice note
 ```
 
 npm blocks package install scripts by default. Currently unapproved and not needed: `protobufjs` (postinstall only prints a version warning) and `esbuild` (works via `@esbuild/win32-x64`). Approve per package with `--allow-scripts=<name>` only if something actually breaks; never disable the protection globally.
