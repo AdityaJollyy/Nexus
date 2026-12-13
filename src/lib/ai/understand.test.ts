@@ -76,12 +76,11 @@ describe("understand", () => {
     expect(userText.trimEnd().endsWith("</content>")).toBe(true);
   });
 
-  it("clamps over-long fields instead of failing", async () => {
+  it("clamps labels and lists, and trims an over-long title at a word boundary", async () => {
     generateContent.mockResolvedValueOnce(
       reply({
         ...VALID,
-        title: "T".repeat(120),
-        summary: Array.from({ length: 90 }, (_, i) => `w${i}`).join(" "),
+        title: "Word ".repeat(30).trim(),
         topic: "machine learning research papers",
         entities: Array.from({ length: 14 }, (_, i) => ({ name: `E${i}`, type: "other" })),
         action_items: ["a", "b", "c", "d", "e", "f", "g"],
@@ -89,12 +88,49 @@ describe("understand", () => {
     );
     const result = await understand("x", ctx);
 
-    expect(result.title.length).toBe(80);
-    expect(result.title.endsWith("…")).toBe(true);
-    expect(result.summary.split(" ")).toHaveLength(60);
+    expect(result.title.length).toBeLessThanOrEqual(100);
+    expect(result.title).toMatch(/^(Word )+Word$/);
     expect(result.topic).toBe("machine learning research");
     expect(result.entities).toHaveLength(10);
     expect(result.action_items).toEqual(["a", "b", "c", "d", "e"]);
+    expect(console.warn).toHaveBeenCalledWith("[gemini] trimmed over-long output", {
+      label: "understand",
+      field: "title",
+      words: 30,
+      chars: 149,
+    });
+  });
+
+  it("trims a 120-word summary at a sentence end and logs it", async () => {
+    const sentence = (n: number) => `${Array.from({ length: n - 1 }, (_, i) => `word${i}`).join(" ")} end.`;
+    // 40 + 40 + 40 = 120 words; only the first two sentences fit in 90.
+    const summary = [sentence(40), sentence(40), sentence(40)].join(" ");
+    generateContent.mockResolvedValueOnce(reply({ ...VALID, summary }));
+    const result = await understand("x", ctx);
+
+    expect(result.summary).toBe(`${sentence(40)} ${sentence(40)}`);
+    expect(result.summary.split(" ")).toHaveLength(80);
+    expect(result.summary.endsWith("end.")).toBe(true);
+    expect(console.warn).toHaveBeenCalledWith("[gemini] trimmed over-long output", {
+      label: "understand",
+      field: "summary",
+      words: 120,
+    });
+  });
+
+  it("does not trim or warn for output within the limits", async () => {
+    generateContent.mockResolvedValueOnce(reply(VALID));
+    await understand("x", ctx);
+    expect(console.warn).not.toHaveBeenCalled();
+  });
+
+  it("warns when Gemini stops at MAX_TOKENS", async () => {
+    generateContent.mockResolvedValueOnce({ ...reply(VALID), candidates: [{ finishReason: "MAX_TOKENS" }] });
+    await understand("x", ctx);
+    expect(console.warn).toHaveBeenCalledWith(
+      "[gemini] output hit MAX_TOKENS; JSON is likely truncated",
+      expect.objectContaining({ label: "understand" }),
+    );
   });
 
   it("retries once with the validation error appended, then succeeds", async () => {
@@ -191,6 +227,9 @@ describe("prompts", () => {
     expect(p).toContain("<content>");
     expect(p).toMatch(/only when .* clear, specific future date/);
     expect(p).toMatch(/high for deadlines, money .* exams and interviews/);
+    expect(p).toContain("2 to 4 complete sentences, aim for 40–70 words, never more than 90");
+    expect(p).toContain("Never end with '…'");
+    expect(p).toContain("a complete phrase, at most 80 characters");
   });
 
   it("user prompt includes source, hint and a placeholder for empty content", () => {

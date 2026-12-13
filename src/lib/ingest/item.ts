@@ -29,6 +29,7 @@ export type ItemDraft = {
   contentKind: ContentKind;
   priority: Priority;
   entities: Understanding["entities"];
+  actionItems: string[];
   suggestedReminder: SuggestedReminder | null;
   /** Shown in the reply, not stored. */
   notice: string | null;
@@ -89,6 +90,7 @@ export function buildItemDraft(source: IngestSource, note: string, understanding
     contentKind: u?.content_kind ?? DEFAULT_KIND[source.sourceType],
     priority: u?.priority ?? "medium",
     entities: u?.entities ?? [],
+    actionItems: u?.action_items ?? [],
     suggestedReminder: u?.suggested_reminder ?? null,
     notice: source.notice,
   };
@@ -101,7 +103,7 @@ function whatsappBoldSafe(text: string): string {
 
 /**
  * "✅ Saved: *<title>*\n<summary>\n🏷 <topic> · <priority>"
- * + "\n📅 Found a date: … Reply *remind* to add it to your calendar." if a date was found
+ * + "\n📅 Found a date: <when>." if a date was found (Phase 4B turns this into a question)
  * + the notice line if part of the link couldn't be read.
  */
 export function formatSavedReply(draft: ItemDraft, timezone: string): string {
@@ -112,7 +114,7 @@ export function formatSavedReply(draft: ItemDraft, timezone: string): string {
   const reminder = draft.suggestedReminder;
   if (reminder) {
     const when = formatReminderTime(new Date(reminder.startAt), timezone, reminder.allDay);
-    lines.push(`📅 Found a date: ${when}. Reply *remind* to add it to your calendar.`);
+    lines.push(`📅 Found a date: ${when}.`);
   }
   if (draft.notice) lines.push(draft.notice);
   return lines.join("\n");

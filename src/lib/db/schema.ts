@@ -92,6 +92,7 @@ export const items = pgTable(
     contentKind: contentKindEnum("content_kind").notNull().default("other"),
     priority: priorityEnum("priority").notNull().default("medium"),
     entities: jsonb("entities").$type<unknown[]>().notNull().default([]),
+    actionItems: jsonb("action_items").$type<string[]>().notNull().default([]),
     suggestedReminder: jsonb("suggested_reminder").$type<SuggestedReminder | null>(),
     waMessageId: text("wa_message_id"),
     status: itemStatusEnum("status").notNull().default("active"),

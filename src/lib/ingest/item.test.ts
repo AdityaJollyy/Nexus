@@ -41,7 +41,7 @@ describe("formatSavedReply", () => {
     });
     expect(formatSavedReply(draft, TZ)).toBe(
       "✅ Saved: *Rust ownership explained*\nA walkthrough of borrowing and lifetimes.\n🏷 rust · high\n" +
-        "📅 Found a date: Sat 19 Dec, 6:00 PM. Reply *remind* to add it to your calendar.",
+        "📅 Found a date: Sat 19 Dec, 6:00 PM.",
     );
   });
 
@@ -50,7 +50,7 @@ describe("formatSavedReply", () => {
       ...understanding,
       suggested_reminder: { title: "Exam", startAt: "2026-12-19T00:00:00+05:30", allDay: true },
     });
-    expect(formatSavedReply(draft, TZ)).toContain("📅 Found a date: Sat 19 Dec. Reply *remind*");
+    expect(formatSavedReply(draft, TZ)).toContain("📅 Found a date: Sat 19 Dec.");
   });
 
   it("keeps the bold title intact when it contains asterisks or newlines", () => {
@@ -77,6 +77,7 @@ describe("buildItemDraft", () => {
   it("maps understanding to item columns and keeps the user's note in content_text", () => {
     const draft = buildItemDraft(webSource, "read before Monday", {
       ...understanding,
+      action_items: ["Read the borrowing chapter"],
       suggested_reminder: { title: "Read", startAt: "2026-12-14T09:00:00+05:30", allDay: false },
     });
     expect(draft).toEqual({
@@ -89,6 +90,7 @@ describe("buildItemDraft", () => {
       contentKind: "article",
       priority: "low",
       entities: [{ name: "Rust", type: "tech" }],
+      actionItems: ["Read the borrowing chapter"],
       suggestedReminder: { title: "Read", startAt: "2026-12-14T09:00:00+05:30", allDay: false },
       notice: null,
     });
@@ -104,6 +106,7 @@ describe("buildItemDraft", () => {
       contentKind: "article",
       priority: "medium",
       entities: [],
+      actionItems: [],
       suggestedReminder: null,
     });
     expect(buildItemDraft({ ...webSource, sourceType: "youtube", title: null }, "", null)).toMatchObject({
