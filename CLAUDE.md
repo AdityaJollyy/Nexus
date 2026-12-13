@@ -44,6 +44,18 @@ src/
     client.ts          Inngest client + typed events (message.received, reminder/created, calendar/connected)
     functions/         Inngest functions; index.ts lists everything served
   lib/
+    ai/
+      gemini.ts        GoogleGenAI client + generateJson (Zod → Gemini JSON schema, one retry on validation failure, logs model/latency/tokens only)
+      intent.ts        classify text: save_note | question | reminder | smalltalk (low confidence → save_note)
+      understand.ts    title/summary/topic/kind/priority/entities/reminder extraction (MODEL_FAST); lengths clamped, past reminders dropped
+      prompt.ts        fenceData (untrusted text in <tags>), user-local "now" string, clamps (pure)
+    ingest/
+      ssrf.ts          safeFetch: http(s) on 80/443 only, DNS-checked + connection pinned, ≤3 redirects re-checked, 10s, 3 MB
+      ip.ts            isBlockedAddress (private/loopback/link-local/CGNAT/multicast/reserved, IPv4-mapped/NAT64/6to4) (pure)
+      url.ts           findFirstUrl (URL + rest of text as note), classifyUrl youtube|instagram|web (pure)
+      link.ts          extractLink: YouTube oEmbed + Gemini video summary; Instagram never fetched; web via Readability/jsdom
+      item.ts          ItemDraft builder + "✅ Saved" reply formatter + intent placeholder replies (pure)
+      save.ts          saveItem (idempotent per wa_message_id; embedding null until Phase 6)
     calendar/
       crypto.ts        AES-256-GCM for tokens at rest (iv.tag.ciphertext)
       connect-tokens.ts  one-time 10-min connect links (sha256 stored, atomic consume)
@@ -51,7 +63,7 @@ src/
       client.ts        getAccessToken (refresh, invalid_grant → revoked), create/deleteEvent, revoke
       event.ts         Calendar event body builder + time formatting (pure)
       testing-warning.ts  Google "Testing" mode 7-day expiry nudge (via pending_notes)
-    commands/router.ts WhatsApp commands (connect/disconnect calendar, status, test reminder, help)
+    commands/router.ts WhatsApp commands (connect/disconnect calendar, status, test reminder, help); matched before intent routing
     whatsapp/
       verify.ts        X-Hub-Signature-256 check, constant-time compare
       types.ts         Zod webhook payload schemas (loose) + extractMessages
