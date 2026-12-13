@@ -3,7 +3,6 @@ import type { Understanding } from "@/lib/ai/understand";
 import { buildItemDraft, formatSavedReply, hasUnderstandableContent, type IngestSource, noteSource } from "./item";
 import { INSTAGRAM_NOTICE } from "./link";
 
-const TZ = "Asia/Kolkata";
 
 const understanding: Understanding = {
   title: "Rust ownership explained",
@@ -14,6 +13,7 @@ const understanding: Understanding = {
   entities: [{ name: "Rust", type: "tech" }],
   action_items: [],
   suggested_reminder: null,
+  date_question: null,
 };
 
 const webSource: IngestSource = {
@@ -28,34 +28,25 @@ const webSource: IngestSource = {
 describe("formatSavedReply", () => {
   it("uses the specified format", () => {
     const draft = buildItemDraft(webSource, "", understanding);
-    expect(formatSavedReply(draft, TZ)).toBe(
+    expect(formatSavedReply(draft)).toBe(
       "✅ Saved: *Rust ownership explained*\nA walkthrough of borrowing and lifetimes.\n🏷 rust · low",
     );
   });
 
-  it("adds the found date in the user's time zone", () => {
+  it("does not mention a found date: that is asked as a separate question", () => {
     const draft = buildItemDraft(webSource, "", {
       ...understanding,
       priority: "high",
       suggested_reminder: { title: "Deadline", startAt: "2026-12-19T12:30:00Z", allDay: false },
     });
-    expect(formatSavedReply(draft, TZ)).toBe(
-      "✅ Saved: *Rust ownership explained*\nA walkthrough of borrowing and lifetimes.\n🏷 rust · high\n" +
-        "📅 Found a date: Sat 19 Dec, 6:00 PM.",
+    expect(formatSavedReply(draft)).toBe(
+      "✅ Saved: *Rust ownership explained*\nA walkthrough of borrowing and lifetimes.\n🏷 rust · high",
     );
-  });
-
-  it("shows only the day for an all-day date", () => {
-    const draft = buildItemDraft(webSource, "", {
-      ...understanding,
-      suggested_reminder: { title: "Exam", startAt: "2026-12-19T00:00:00+05:30", allDay: true },
-    });
-    expect(formatSavedReply(draft, TZ)).toContain("📅 Found a date: Sat 19 Dec.");
   });
 
   it("keeps the bold title intact when it contains asterisks or newlines", () => {
     const draft = buildItemDraft(webSource, "", { ...understanding, title: "5 *amazing*\ntips" });
-    expect(formatSavedReply(draft, TZ).split("\n")[0]).toBe("✅ Saved: *5 amazing tips*");
+    expect(formatSavedReply(draft).split("\n")[0]).toBe("✅ Saved: *5 amazing tips*");
   });
 
   it("appends the notice and tolerates a missing summary/topic", () => {
@@ -67,7 +58,7 @@ describe("formatSavedReply", () => {
       notice: INSTAGRAM_NOTICE,
       hint: null,
     };
-    expect(formatSavedReply(buildItemDraft(instagram, "", null), TZ)).toBe(
+    expect(formatSavedReply(buildItemDraft(instagram, "", null))).toBe(
       `✅ Saved: *Instagram post*\n🏷 medium\n${INSTAGRAM_NOTICE}`,
     );
   });
@@ -92,8 +83,26 @@ describe("buildItemDraft", () => {
       entities: [{ name: "Rust", type: "tech" }],
       actionItems: ["Read the borrowing chapter"],
       suggestedReminder: { title: "Read", startAt: "2026-12-14T09:00:00+05:30", allDay: false },
+      dateQuestion: null,
       notice: null,
     });
+  });
+
+  it("drops the suggested reminder when there is a date question", () => {
+    const dateQuestion = {
+      question: "Which 5th?",
+      options: [
+        { label: "5 Jan", startAt: "2027-01-05T00:00:00+05:30", allDay: true },
+        { label: "5 Feb", startAt: "2027-02-05T00:00:00+05:30", allDay: true },
+      ],
+    };
+    const draft = buildItemDraft(webSource, "", {
+      ...understanding,
+      suggested_reminder: { title: "Read", startAt: "2026-12-14T09:00:00+05:30", allDay: false },
+      date_question: dateQuestion,
+    });
+    expect(draft.suggestedReminder).toBeNull();
+    expect(draft.dateQuestion).toEqual(dateQuestion);
   });
 
   it("falls back to sensible defaults without understanding", () => {

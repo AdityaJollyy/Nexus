@@ -15,6 +15,13 @@
       "when": 1797146722677,
       "tag": "0001_unknown_warpath",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797147619427,
+      "tag": "0002_aberrant_monster_badoon",
+      "breakpoints": true
     }
   ]
 }

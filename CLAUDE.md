@@ -31,6 +31,27 @@ Next.js 16 App Router · TypeScript (strict) · npm (not pnpm/yarn) · Drizzle O
 - The Inngest SDK reads its own env vars (`INNGEST_EVENT_KEY`, `INNGEST_SIGNING_KEY`, `INNGEST_DEV`); that's the one exception to the env rule.
 - `EMBEDDING_DIM` (env) must equal `EMBEDDING_DIM` in `schema.ts` (768). Changing it needs a migration.
 
+## Clarifying questions (hard rules)
+
+- Nothing the user sends is ever lost: save first (or keep the inbound row), then ask. Ignoring a question must be safe.
+- At most ONE open question per user (partial unique index). A new question supersedes the old one, after applying the old one's safe default.
+- At most one question per message; at most 2 rounds per topic, then use the safe default.
+- Ask only in the doubt cases in the table below. Never ask "are you sure?" about clear messages.
+- Questions are normal replies inside the 24h window. Nexus never asks first and never chases an unanswered question (expiry is lazy, 2h, no cron).
+- The user's answer is untrusted data: fence it in prompts, and validate every button/option id against the user's own question.
+- Order in process-message: taps → commands → the question (context.id swipe-reply / button id / open question) → normal routing. Exception: while a question is open, a message that is only a number, yes/no or skip goes to the question, never to commands.
+- When matchAnswer can't match a reply, exactly ONE model call resolves it (`resolveFreeTextAnswer`): `resolveDateAnswer` for date_pick, `interpretAnswer` for every other kind. Either can say "new_message" (then the question is superseded and the message processed normally). Model output is validated in code (option ids against the question, dates via `acceptDateAnswer`).
+- Answers are claimed atomically (`claimAnswer`, `answeredBy` = inbound message id) inside one memoized step; every answer action must be idempotent.
+- Logs carry question id, kind, status changes and match method (button | context | number | label | yesno | ai) — never question or answer text.
+- Meta shapes used: send `type: "interactive"`, `interactive.type: "button"` (≤3 buttons, title ≤20 chars, id ≤256, body ≤1024); inbound `context {from,id}`, `interactive.button_reply|list_reply {id,title}`, `button {payload,text}`. Button id = `<questionId>:<optionId>`. A WhatsApp Web tap can arrive as an `errors` array with code 131000 plus `context.id`: reply asking for the number, keep the question open.
+
+| kind | asked when | options | safe default |
+| --- | --- | --- | --- |
+| `intent_unclear` | intent confidence < 0.6 and text < 300 chars (no link); asked after saving as a note | Keep note + top two of Search memory / Set reminder / Just chatting | keep the note |
+| `offer_reminder` | the saved item has a clear future `suggested_reminder` (or a `date_pick` was answered) | Add reminder / No thanks | no reminder; the date stays on the item (`remind` adds it later) |
+| `date_pick` | `understand()` returns `date_question`: a deadline/event whose exact date or time is ambiguous (forces `suggested_reminder` null) | 2–3 candidate dates (`d1`…), or a typed date ("June", "20 Jan") combined with the original message; must be future and < 2 years away, else it counts as a round | no date |
+| `link_note` | a link with nothing readable (unreadable page, Instagram, YouTube metadata only) and no note from the user | free text (or *skip*) | keep the link as is |
+
 ## Folder map
 
 ```
@@ -47,7 +68,7 @@ src/
     ai/
       gemini.ts        GoogleGenAI client + generateJson (Zod → Gemini JSON schema, one retry on validation failure, logs model/latency/tokens only)
       intent.ts        classify text: save_note | question | reminder | smalltalk (low confidence → save_note)
-      understand.ts    title/summary/topic/kind/priority/entities/reminder extraction (MODEL_FAST); lengths clamped, past reminders dropped
+      understand.ts    title/summary/topic/kind/priority/entities/reminder/date_question extraction (MODEL_FAST); lengths clamped, past reminders dropped; the summary describes only the user's content (SUMMARY_CONTENT_RULE), never Nexus's reasoning
       prompt.ts        fenceData (untrusted text in <tags>), user-local "now" string, clamps (pure)
     ingest/
       ssrf.ts          safeFetch: http(s) on 80/443 only, DNS-checked + connection pinned, ≤3 redirects re-checked, 10s, 3 MB
@@ -63,12 +84,20 @@ src/
       client.ts        getAccessToken (refresh, invalid_grant → revoked), create/deleteEvent, revoke
       event.ts         Calendar event body builder + time formatting (pure)
       testing-warning.ts  Google "Testing" mode 7-day expiry nudge (via pending_notes)
-    commands/router.ts WhatsApp commands (connect/disconnect calendar, status, test reminder, help); matched before intent routing
+      item-reminder.ts createReminderForItem (idempotent per item), latestRemindableItem (for "remind")
+    commands/router.ts WhatsApp commands (connect/disconnect calendar, status, test reminder, remind, help); matched before intent routing
+    conversation/
+      match.ts         pure: matchAnswer, button ids, renderQuestion (≤3 → buttons, more → numbered list), safe-default descriptions, list memory
+      questions.ts     DB: openQuestion (supersede + insert in one batch), getOpenQuestion (lazy expiry), findQuestionByWaMessageId, resolveQuestion, claimAnswer, interpretAnswer (MODEL_FAST), rememberList/listItemAt
+      kinds.ts         pure: per-kind question specs + followUpQuestion priority
+      route.ts         pure: routeInbound (taps → commands → question → normal)
+      resolve.ts       free-text fallback (one MODEL_FAST call): resolveDateAnswer + acceptDateAnswer (date_pick), else interpretAnswer
+      answer.ts        findTargetQuestion, answerQuestion (skip, rounds, per-kind actions)
     whatsapp/
       verify.ts        X-Hub-Signature-256 check, constant-time compare
-      types.ts         Zod webhook payload schemas (loose) + extractMessages
+      types.ts         Zod webhook payload schemas (loose) + extractMessages, toInboundReply (button/list/context/errors)
       ingest.ts        allowlist → upsert user → idempotent inbound insert → send event
-      client.ts        sendText (24h guard, splitting), markAsRead, appendPendingNotes
+      client.ts        sendText / sendButtons (24h guard, splitting), askQuestion, markAsRead, appendPendingNotes / claimPendingNotes
       window.ts        isWithinReplyWindow (23h50m), text.ts splitter, allowlist.ts
     env.ts             Zod-validated, lazily parsed server env (the only env access point)
     env.test.ts        Vitest tests for env parsing
@@ -80,6 +109,7 @@ scripts/
   db-check.ts          Prints PG version, checks pgvector, lists tables
 drizzle.config.ts      drizzle-kit config (reads DATABASE_URL from .env.local)
 vitest.config.mts      Vitest (node environment, `@` -> src)
+src/test/fake-db.ts    Test helper: records drizzle builder chains in place of getDb()
 ```
 
 ## Commands
