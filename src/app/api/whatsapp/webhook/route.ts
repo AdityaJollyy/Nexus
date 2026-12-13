@@ -9,6 +9,16 @@ import { safeEqual, verifySignature } from "@/lib/whatsapp/verify";
 
 const ok = () => new Response(null, { status: 200 });
 
+/** Picks code, title, message and error_data.details from a status's `errors` array (loosely typed). */
+function statusErrors(errors: unknown) {
+  if (!Array.isArray(errors)) return undefined;
+  return errors.map((e: unknown) => {
+    const err = (e ?? {}) as Record<string, unknown>;
+    const data = (err.error_data ?? {}) as Record<string, unknown>;
+    return { code: err.code, title: err.title, message: err.message, details: data.details };
+  });
+}
+
 /** Meta's one-time subscription handshake. */
 export async function GET(req: NextRequest) {
   const params = req.nextUrl.searchParams;
@@ -47,6 +57,20 @@ export async function POST(req: NextRequest) {
     return ok();
   }
   if (parsed.data.object !== "whatsapp_business_account") return ok();
+
+  // Delivery receipts: log only, never sent to Inngest.
+  for (const entry of parsed.data.entry) {
+    for (const change of entry.changes) {
+      for (const status of change.value.statuses ?? []) {
+        console.log("[whatsapp] status", {
+          id: status.id,
+          status: status.status,
+          recipient_id: status.recipient_id,
+          errors: statusErrors(status.errors),
+        });
+      }
+    }
+  }
 
   try {
     for (const { message, displayName } of extractMessages(parsed.data)) {
