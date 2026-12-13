@@ -1,5 +1,5 @@
 import { eq } from "drizzle-orm";
-import { revoke } from "@/lib/calendar/client";
+import { CalendarDisconnectedError, describeGoogleError, getAccessToken, revoke } from "@/lib/calendar/client";
 import { createConnectToken } from "@/lib/calendar/connect-tokens";
 import { formatDate, formatReminderTime } from "@/lib/calendar/event";
 import { connectUrl } from "@/lib/calendar/oauth";
@@ -48,6 +48,13 @@ export function connectCalendarReply(url: string): string {
   return `Tap to connect Google Calendar (valid 10 min):\n${url}\nIf Google shows 'disallowed_useragent', open the link in Chrome.`;
 }
 
+export const CALENDAR_DISCONNECTED_TEXT = "⚠️ Your Google Calendar got disconnected.";
+
+/** Reply for "calendar status" when Google rejected the stored grant: the notice plus a fresh connect link. */
+export function disconnectedStatusReply(url: string): string {
+  return `${CALENDAR_DISCONNECTED_TEXT}\n${connectCalendarReply(url)}`;
+}
+
 async function userTimezone(userId: string): Promise<string> {
   const [user] = await getDb().select({ timezone: users.timezone }).from(users).where(eq(users.id, userId)).limit(1);
   return user?.timezone ?? env.DEFAULT_TIMEZONE;
@@ -74,8 +81,25 @@ export async function runCommand(command: CommandName, ctx: { userId: string }):
         .where(eq(googleConnections.userId, userId))
         .limit(1);
       if (!conn || conn.status !== "active") return { reply: "Not connected. Send 'connect calendar'." };
+
+      // Ask Google, not the cached access token: a revoked grant only shows up on refresh.
+      // getAccessToken marks the connection revoked on invalid_grant.
+      let unverified = false;
+      try {
+        await getAccessToken(userId, { forceRefresh: true });
+      } catch (err) {
+        if (err instanceof CalendarDisconnectedError) {
+          const token = await createConnectToken(userId);
+          return { reply: disconnectedStatusReply(connectUrl(token)) };
+        }
+        // Transient failure (network, Google 5xx): report what we know, flagged as unverified.
+        console.warn(`calendar status: token refresh failed: ${describeGoogleError(err)}`);
+        unverified = true;
+      }
+
       const since = formatDate(conn.connectedAt, await userTimezone(userId));
-      return { reply: `Connected as ${conn.email ?? "(unknown email)"} since ${since}` };
+      const note = unverified ? " (couldn't reach Google to verify just now)" : "";
+      return { reply: `Connected as ${conn.email ?? "(unknown email)"} since ${since}${note}` };
     }
 
     case "disconnect_calendar": {
